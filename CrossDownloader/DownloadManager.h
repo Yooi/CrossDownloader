@@ -79,6 +79,11 @@ protected slots:
 	void downloadAndMergeTSFiles(const QJsonObject & item, const QString & outputFilePath);
 
 	void downloadFiles(QStringList tsUrls, QString outputFilePath);
+	
+	// 大文件分片下载
+	bool checkRangeSupport(const QUrl &url, const QJsonObject &item, qint64 &fileSize);
+	QPair<int, QByteArray> downloadChunk(int index, const QUrl &url, qint64 start, qint64 end);
+	void downloadLargeFile(const QJsonObject &item, const QString &outputFilePath);
 
 	void mergeFiles(QList<QByteArray> chunks, QString outputFilePath);
 
@@ -109,6 +114,10 @@ private:
 	QFuture<QMap<int, QByteArray>> m_future;
 	QFutureWatcher<QMap<int, QByteArray>> m_watcher;
 	QJsonObject m_downloadObject;
+	
+	// 大文件分片下载
+	bool m_useMultiThread;
+	qint64 m_totalFileSize;
 	QNetworkCookieJar* m_cookiejar;
 
 	QList<DWORD> m_threadIDs;

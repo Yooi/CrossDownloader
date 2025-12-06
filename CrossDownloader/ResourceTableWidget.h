@@ -129,7 +129,7 @@ public:
 
 	void updateItemStatus(int id, int status);
 
-	QIcon getStatusIcon(int status, QString type = 0);
+	QIcon getStatusIcon(int status, QString type = 0, QString filepath = QString());
 
 	void updateView();
 
@@ -143,16 +143,27 @@ public:
 
 	QJsonObject getRowInfo(int row);
 
+	// 重写 removeRow 以同步更新 m_idMap
+	void removeRow(int row);
+
+	QList<int> getSelectedIds();
+	int getSelectedCount();
+	bool hasSelection();
+
 signals:
 	void start(int id);
 	void remove(int id);
 	void openResource(int id, APIType type, QString keyword=0);
+	void batchPlay(QList<int> ids);
+	void batchRemove(QList<int> ids);
+	void batchStart(QList<int> ids);
 
 public slots:
 	void selectAllRows(bool checked);
 
 protected:
 	void mousePressEvent(QMouseEvent *event) override;
+	void keyPressEvent(QKeyEvent *event) override;
 
 	
 private slots:
@@ -168,6 +179,9 @@ private:
 	bool m_infinityScroll;
 	//id -- row
 	QMap<int, QTableWidgetItem*> m_idMap;
+	
+	// 辅助方法：从 m_idMap 中移除指定行的所有项
+	void removeFromIdMap(int row);
 };
 
 class MetaCard : public QWidget

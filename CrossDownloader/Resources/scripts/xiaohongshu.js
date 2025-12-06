@@ -73,7 +73,7 @@ async function overrideJs()
     function getRunTimeJs(){
         let scripts = document.getElementsByTagName('script')
         for(let i=0; i<scripts.length; i++){
-            if(scripts[i].src.indexOf('runtime-main')>-1){
+            if(scripts[i].src.indexOf('runtime')>-1){
                 return scripts[i].src
             }
         }
@@ -90,7 +90,7 @@ async function overrideJs()
 
     let funcIndex = 0
     for (const key in self.webpackChunkxhs_pc_web[0][1]) {
-        if (self.webpackChunkxhs_pc_web[0][1][key].toString().indexOf('/api/sns/web/v1/search/hotlist') > -1) {
+        if (self.webpackChunkxhs_pc_web[0][1][key].toString().indexOf('/api/sns/web/v1/note/like/page') > -1) {
             funcIndex = key
             break;
         }
@@ -324,10 +324,18 @@ class APIManager {
         var t;
         if (null === (t = window) || void 0 === t || !t.BigInt)
             return "";
+        // 0x7ffffffe
         var e = BigInt(Date.now())
             , r = BigInt(Math.ceil(2147483646 * Math.random()));
         return e <<= BigInt(64),
         (e += r).toString(36)
+    }
+
+    request_id(){
+        if (!(null === (e = window) || void 0 === e ? void 0 : e.BigInt))
+                return "";
+        var e, t = BigInt(Date.now()), n = BigInt(Math.ceil(0x7ffffffe * Math.random()));
+        return "".concat(n, "-").concat(t)
     }
 
     async loginStatus() {

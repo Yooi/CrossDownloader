@@ -114,7 +114,7 @@ Api ApiManager::apiParser(const QString & site, const QString & url, APIType typ
 				api.name = typeToName(api.type);
 			}
 		}
-		else if (url.indexOf(".douyin.com/channel/") != -1) {
+		else if (url.indexOf(".douyin.com/jingxuan") != -1) {
 			params["channel_id"] = QUrl(url).fileName();
 			api.type = APIType::CHENNAL;
 			api.name = typeToName(api.type);

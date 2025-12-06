@@ -3,6 +3,12 @@
 #include <QSqlRecord>
 #include <QSqlField> 
 #include <QtConcurrent>
+#include <QFileIconProvider>
+#include <QKeyEvent>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 ResourceTableWidget::ResourceTableWidget(QWidget *parent)
 	:QTableWidget(parent)
@@ -12,8 +18,12 @@ ResourceTableWidget::ResourceTableWidget(QWidget *parent)
 	, m_menuType(Menu::None)
 	, m_infinityScroll(true)
 {
-	//CustomizeTableHeader* myHeader = new CustomizeTableHeader(Qt::Horizontal, this);
-	//setHorizontalHeader(myHeader);
+	// 启用 Excel 风格的多选模式
+	setSelectionBehavior(QAbstractItemView::SelectRows);
+	setSelectionMode(QAbstractItemView::ExtendedSelection);
+	// 启用焦点和键盘交互
+	setFocusPolicy(Qt::StrongFocus);
+	setTabKeyNavigation(true);
 	//remove click border of the cell
 	setItemDelegate(new NoFocusDelegate());
 	//setColumnWidth(0, 30);
@@ -22,7 +32,6 @@ ResourceTableWidget::ResourceTableWidget(QWidget *parent)
 	//TMP: get file icon for all, temp approach here
 	m_videoIcon = Utils::getLocalFileIcon("mp4");
 
-	//connect(myHeader, &CustomizeTableHeader::toggleSelectAll, this, &ResourceTableWidget::selectAllRows);
 	connect(this, &QTableView::customContextMenuRequested, [=](QPoint pos) {
 		if (m_menuType == Menu::None) {
 			return;
@@ -47,11 +56,12 @@ ResourceTableWidget::~ResourceTableWidget()
 
 void ResourceTableWidget::selectAllRows(bool checked)
 {
-	for (int row = 0; row < rowCount(); ++row)
-	{
-		QTableWidgetItem *checkBoxItem = item(row, 0);
-		if (checkBoxItem)
-			checkBoxItem->setCheckState(checked ? Qt::Checked : Qt::Unchecked);
+	// 遍历所有行，设置 checkbox 状态
+	for (int row = 0; row < rowCount(); ++row) {
+		QTableWidgetItem* checkboxItem = item(row, 0);
+		if (checkboxItem && (checkboxItem->flags() & Qt::ItemIsUserCheckable)) {
+			checkboxItem->setCheckState(checked ? Qt::Checked : Qt::Unchecked);
+		}
 	}
 }
 
@@ -60,11 +70,40 @@ void ResourceTableWidget::buildMenu(int row)
 	int id = item(row, 0)->data(Qt::UserRole).toInt();
 	qDebug() << "ResourceTableWidget::buildMenu" << row << id;
 
+	QList<int> selectedIds = getSelectedIds();
+	int selectedCount = selectedIds.size();
+	
+	// 如果有多选，显示批量操作菜单
+	if (selectedCount > 1) {
+		m_menu->addAction(QIcon(":/CrossDownloader/Resources/download.png"), 
+			QStringLiteral("批量下载 (%1)").arg(selectedCount), [=]() {
+			emit batchStart(selectedIds);
+		});
+		
+		m_menu->addAction(QIcon(":/CrossDownloader/Resources/video.png"), 
+			QStringLiteral("批量播放 (%1)").arg(selectedCount), [=]() {
+			emit batchPlay(selectedIds);
+		});
+		
+		m_menu->addAction(QIcon(":/CrossDownloader/Resources/delete.png"), 
+			QStringLiteral("批量删除 (%1)").arg(selectedCount), [=]() {
+			emit batchRemove(selectedIds);
+		});
+		return;
+	}
+
+	// 单选菜单
 	QJsonObject rowInfo = getRowInfo(row);
 	QStringList tags = Utils::extractHashtags(item(row, 0)->text());
 	if (rowInfo["status"].toInt() == 2) {
 		m_menu->addAction(QIcon(":/CrossDownloader/Resources/video.png"), QStringLiteral("播放"), [=]() {
-			QDesktopServices::openUrl(QUrl::fromLocalFile(rowInfo["filepath"].toString()));
+			// 使用 ShellExecute 打开文件，确保能找到关联的播放软件
+			QString filePath = QDir::toNativeSeparators(rowInfo["filepath"].toString());
+			#ifdef Q_OS_WIN
+				ShellExecuteW(NULL, L"open", reinterpret_cast<const wchar_t*>(filePath.utf16()), NULL, NULL, SW_SHOW);
+			#else
+				QDesktopServices::openUrl(QUrl::fromLocalFile(rowInfo["filepath"].toString()));
+			#endif
 			});
 
 		m_menu->addAction(QIcon(":/CrossDownloader/Resources/folder-open.png"), QStringLiteral("打开文件夹"), [=]() {
@@ -82,10 +121,11 @@ void ResourceTableWidget::buildMenu(int row)
 	//qDebug() << tags << item(row, 0)->text();
 
 	m_menu->addAction(QIcon(":/CrossDownloader/Resources/delete.png"), QStringLiteral("删除"), [=]() {
-		//because if item is downloading, it will crash the app if remove the row
+		// 先停止下载任务，避免崩溃
+		emit remove(id);
+		// 然后删除行和数据库记录
 		removeRow(row);
 		m_db->removeResource(QString::number(id));
-		emit remove(id);
 		});
 	m_menu->addSeparator();
 	if (!rowInfo["nickname"].toString().isEmpty()) {
@@ -117,17 +157,21 @@ void ResourceTableWidget::addRow(const QString &name, const QString &value, cons
 	insertRow(row);
 	QString type = data["type"].toString();
 
-	CustomTableWidgetItem *checkBoxItem = new CustomTableWidgetItem("", true);
-	setItem(row, 0, checkBoxItem);
-	checkBoxItem->setData(Qt::UserRole, data);
-
+	// 第 0 列：checkbox
+	QTableWidgetItem *checkboxItem = new CustomTableWidgetItem("", true);
+	checkboxItem->setData(Qt::UserRole, data);
+	setItem(row, 0, checkboxItem);
+	
+	// 第 1 列：名称/描述（带图标）
 	QIcon icon = m_videoIcon;
 	if (type != "mp4") {
 		icon = Utils::getLocalFileIcon("jpg");
 	}
-	setItem(row, 1, new QTableWidgetItem(icon, name));
+	QTableWidgetItem *nameItem = new QTableWidgetItem(icon, name);
+	setItem(row, 1, nameItem);
+	
+	// 第 2 列：分辨率
 	setItem(row, 2, new QTableWidgetItem(value));
-
 }
 
 /*
@@ -138,7 +182,7 @@ pointer the determine the absoluate pos of the item in the table
 QTableWidgetItem* ResourceTableWidget::prepand(const QJsonObject& data)
 {
 	insertRow(0);
-	QTableWidgetItem* item = new QTableWidgetItem(getStatusIcon(data["status"].toInt(), data["type"].toString()), data["subject"].toString());
+	QTableWidgetItem* item = new QTableWidgetItem(getStatusIcon(data["status"].toInt(), data["type"].toString(), data["filepath"].toString()), data["subject"].toString());
 	item->setData(Qt::UserRole, data["id"].toInt());
 
 	setItem(0, 0, item);
@@ -173,7 +217,9 @@ QTableWidgetItem* ResourceTableWidget::append(const QSqlRecord& record)
 	insertRow(row);
 	int status = record.field("status").value().toInt();
 	status = status == 0 ? 3 : status;
-	QTableWidgetItem* item = new QTableWidgetItem(getStatusIcon(status, record.field("type").value().toString()), record.field("subject").value().toString());
+	QString filepath = record.field("filepath").value().toString();
+	QString type = record.field("type").value().toString();
+	QTableWidgetItem* item = new QTableWidgetItem(getStatusIcon(status, type, filepath), record.field("subject").value().toString());
 	item->setData(Qt::UserRole, record.field("id").value().toInt());
 	setItem(row, 0, item);
 	setItem(row, 1, new CustomTableWidgetItem(record.field("status").value().toInt() == 2 ? "100%" : "0%"));
@@ -221,10 +267,14 @@ QTableWidgetItem * ResourceTableWidget::addComment(const QJsonObject & data)
 void ResourceTableWidget::updateItemStatus(int id, int status)
 {
 	QTableWidgetItem* tableitem = item(getRow(id), 0);
-	tableitem->setIcon(getStatusIcon(status, "mp4"));
+	// 获取文件路径以获取正确的图标
+	QJsonObject rowInfo = m_db->getResource(QString::number(id));
+	QString filepath = rowInfo["filepath"].toString();
+	QString type = rowInfo["type"].toString();
+	tableitem->setIcon(getStatusIcon(status, type, filepath));
 }
 
-QIcon ResourceTableWidget::getStatusIcon(int status, QString type)
+QIcon ResourceTableWidget::getStatusIcon(int status, QString type, QString filepath)
 {
 	switch (status)
 	{
@@ -233,6 +283,12 @@ QIcon ResourceTableWidget::getStatusIcon(int status, QString type)
 	case 1:
 		return QIcon(":/CrossDownloader/Resources/downloading.png");
 	case 2:
+		// 使用实际文件路径获取系统关联的图标
+		if (!filepath.isEmpty() && QFile::exists(filepath)) {
+			QFileIconProvider iconProvider;
+			return iconProvider.icon(QFileInfo(filepath));
+		}
+		// 如果文件不存在，使用文件类型获取图标
 		return Utils::getLocalFileIcon(type);
 	case 3:
 		return QIcon(":/CrossDownloader/Resources/stop.png");
@@ -251,14 +307,15 @@ void ResourceTableWidget::updateView()
 QJsonArray ResourceTableWidget::selectedRowData()
 {
 	QJsonArray list;
-	for (int row = 0; row < rowCount(); ++row)
-	{
-		QTableWidgetItem *checkBoxItem = item(row, 0);
-		if (checkBoxItem && checkBoxItem->checkState() == Qt::Checked) {
-			list.append(checkBoxItem->data(Qt::UserRole).toJsonObject());
+	
+	// 遍历所有行，只返回勾选的项
+	for (int row = 0; row < rowCount(); ++row) {
+		QTableWidgetItem* checkboxItem = item(row, 0);
+		if (checkboxItem && checkboxItem->checkState() == Qt::Checked) {
+			list.append(checkboxItem->data(Qt::UserRole).toJsonObject());
 		}
-			
 	}
+	
 	return list;
 }
 
@@ -268,14 +325,52 @@ void ResourceTableWidget::mousePressEvent(QMouseEvent * event)
 		// Determine the item at the mouse position
 		QTableWidgetItem *item = itemAt(event->pos());
 
-		// If an item is clicked, select the entire row
+		// 如果右键点击的行不在已选择的行中，才改变选择
 		if (item) {
-			setCurrentItem(item);
-			selectRow(item->row());
+			int clickedRow = item->row();
+			QList<QTableWidgetItem*> selectedItems = this->selectedItems();
+			bool isRowSelected = false;
+			
+			// 检查点击的行是否已经被选中
+			for (QTableWidgetItem* selectedItem : selectedItems) {
+				if (selectedItem->row() == clickedRow) {
+					isRowSelected = true;
+					break;
+				}
+			}
+			
+			// 如果点击的行未被选中，则选择该行（会清除其他选择）
+			if (!isRowSelected) {
+				setCurrentItem(item);
+				selectRow(clickedRow);
+			}
 		}
 	}
 
 	QTableWidget::mousePressEvent(event);
+}
+
+void ResourceTableWidget::keyPressEvent(QKeyEvent *event)
+{
+	// 处理 Ctrl+A 全选
+	if (event->matches(QKeySequence::SelectAll)) {
+		QTableWidget::selectAll();
+		event->accept();
+		return;
+	}
+	
+	// 处理 Delete 键删除选中项
+	if (event->key() == Qt::Key_Delete) {
+		QList<int> selectedIds = getSelectedIds();
+		if (!selectedIds.isEmpty()) {
+			emit batchRemove(selectedIds);
+		}
+		event->accept();
+		return;
+	}
+	
+	// 其他键盘事件交给父类处理
+	QTableWidget::keyPressEvent(event);
 }
 
 void ResourceTableWidget::loadResourceData()
@@ -327,4 +422,69 @@ QJsonObject ResourceTableWidget::getRowInfo(int row)
 	int id = table_item->data(Qt::UserRole).toInt();
 	
 	return m_db->getResource(QString::number(id));
+}
+
+void ResourceTableWidget::removeRow(int row)
+{
+	if (row < 0 || row >= rowCount()) {
+		return;
+	}
+	
+	// 从 m_idMap 中移除该行的所有引用
+	removeFromIdMap(row);
+	
+	// 调用基类的 removeRow
+	QTableWidget::removeRow(row);
+	
+	// 注意：删除行后，该行之后的所有行的 row() 值会减1
+	// 但 m_idMap 中存储的是 QTableWidgetItem 指针，它们的 row() 会自动更新
+}
+
+void ResourceTableWidget::removeFromIdMap(int row)
+{
+	// 先收集需要删除的key，避免迭代过程中修改map
+	QList<int> keysToRemove;
+	for (auto it = m_idMap.constBegin(); it != m_idMap.constEnd(); ++it) {
+		if (it.value() && it.value()->row() == row) {
+			keysToRemove.append(it.key());
+		}
+	}
+	
+	// 批量删除
+	for (int key : keysToRemove) {
+		m_idMap.remove(key);
+	}
+}
+
+QList<int> ResourceTableWidget::getSelectedIds()
+{
+	QList<int> ids;
+	QList<QTableWidgetItem*> items = QTableWidget::selectedItems();
+	QSet<int> addedRows; // 避免重复添加同一行
+	
+	for (QTableWidgetItem* item : items) {
+		int row = item->row();
+		if (!addedRows.contains(row)) {
+			addedRows.insert(row);
+			QTableWidgetItem* firstItem = this->item(row, 0);
+			if (firstItem) {
+				int id = firstItem->data(Qt::UserRole).toInt();
+				if (id > 0) {
+					ids.append(id);
+				}
+			}
+		}
+	}
+	
+	return ids;
+}
+
+int ResourceTableWidget::getSelectedCount()
+{
+	return getSelectedIds().size();
+}
+
+bool ResourceTableWidget::hasSelection()
+{
+	return !QTableWidget::selectedItems().isEmpty();
 }

@@ -54,7 +54,7 @@ public:
 		m_resDialog.release();
 		m_isClose = false;
 		m_resDialog = std::make_unique<ResourceDialog>(qobject_cast<CApplication*>(qApp)->newClient());
-		//qDebug() << "Call API1111111:" << api.site << api.name << api.params;
+		qDebug() << "Call API1111111:" << api.site << api.name << api.params;
 		//if use close res dialog
 		if (api.name.isEmpty()) {
 			functor(m_resDialog.get(), QJsonObject());

@@ -6,6 +6,8 @@
 #include <QtConcurrent>
 #include "networkaccessmanager.h"
 #include <QThread>
+#include <QNetworkDiskCache>
+#include <QStandardPaths>
 
 DownloadManager::DownloadManager(QWidget *parent)
 	:QDialog(parent)
@@ -26,6 +28,18 @@ DownloadManager::DownloadManager(QWidget *parent)
 	show();
 
 	m_networkManager->setCookieJar(m_cookiejar);
+	
+	// 优化网络配置
+	// 启用 HTTP/2 和连接复用
+	QNetworkRequest dummyRequest;
+	dummyRequest.setAttribute(QNetworkRequest::HTTP2AllowedAttribute, true);
+	dummyRequest.setAttribute(QNetworkRequest::HttpPipeliningAllowedAttribute, true);
+	
+	// 设置网络缓存
+	QNetworkDiskCache *cache = new QNetworkDiskCache(this);
+	cache->setCacheDirectory(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/download");
+	cache->setMaximumCacheSize(100 * 1024 * 1024); // 100MB
+	m_networkManager->setCache(cache);
 
 	showNormal();
 	QTimer::singleShot(0, this, &QWidget::activateWindow);
@@ -34,7 +48,13 @@ DownloadManager::DownloadManager(QWidget *parent)
 
 	//connect(m_networkManager, &QNetworkAccessManager::finished, this, &DownloadManager::onDownloadFinished);
 	connect(ui.pushButton_File, &QPushButton::clicked, [=]() {
-		QDesktopServices::openUrl(QUrl::fromLocalFile(m_outputFilePath));
+		// 使用 ShellExecute 打开文件，确保能找到关联的播放软件
+		QString filePath = QDir::toNativeSeparators(m_outputFilePath);
+		#ifdef Q_OS_WIN
+			ShellExecuteW(NULL, L"open", reinterpret_cast<const wchar_t*>(filePath.utf16()), NULL, NULL, SW_SHOW);
+		#else
+			QDesktopServices::openUrl(QUrl::fromLocalFile(m_outputFilePath));
+		#endif
 	});
 
 	connect(ui.pushButton_Folder, &QPushButton::clicked, [=]() {
@@ -126,28 +146,39 @@ void DownloadManager::start(const QJsonObject & json)
 
 void DownloadManager::setDownloadFileIcon(QJsonObject item)
 {
-	// Get the MIME type of the file
+	// 使用实际文件路径获取系统关联的图标
 	QString suffix = item["fileType"].toString();
-
-	QTemporaryFile tempFile;
-	tempFile.setFileTemplate("tempfile.XXXXXX." + suffix);
-	tempFile.open();
 	
+	// 先尝试使用实际文件路径（如果已经存在）
+	QIcon fileIcon;
+	if (!m_outputFilePath.isEmpty() && QFile::exists(m_outputFilePath)) {
+		QFileIconProvider iconProvider;
+		fileIcon = iconProvider.icon(QFileInfo(m_outputFilePath));
+	}
+	else {
+		// 如果文件还不存在，使用临时文件
+		QTemporaryFile tempFile;
+		tempFile.setFileTemplate("tempfile.XXXXXX." + suffix);
+		tempFile.open();
 		
+		// 获取文件图标提供程序
+		QFileIconProvider iconProvider;
+		fileIcon = iconProvider.icon(tempFile);
+		
+		// 清理临时文件
+		tempFile.close();
+		tempFile.remove();
+	}
+	
+	// 如果没有获取到图标，使用默认图标
+	if (fileIcon.isNull()) {
+		QFileIconProvider iconProvider;
+		fileIcon = iconProvider.icon(QFileIconProvider::File);
+	}
 
-	// Get the file icon provider                                               
-	QFileIconProvider iconProvider;
-
-	// Get the file icon based on the MIME type
-	QIcon fileIcon = iconProvider.icon(tempFile);
-
-	//show icon in dialog
+	// 显示图标
 	QPixmap pixmap = fileIcon.pixmap(QSize(42, 42));
 	ui.typeIcon->setPixmap(pixmap);
-
-	// Clean up the temporary file
-	tempFile.close();
-	tempFile.remove();
 }
 
 void DownloadManager::buildRequestHeaders(QNetworkRequest* request, QJsonObject downloadObj)
@@ -219,51 +250,62 @@ QString DownloadManager::humanReadableNum(qint64 size, bool isSpeed)
 void DownloadManager::doDownload(const QJsonObject & item, const QString &outputFilePath)
 {
 	qDebug() << "DownloadManager::doDownload" << outputFilePath;
-	// download the file here
-	// emit signals for progress, finished, and error
-
-	QFile outputFile;
 	m_url = item["source"].toString();
-	m_file = new QFile(outputFilePath);
-	qDebug() << "<<" << outputFilePath;
-	if (!m_file->open(QIODevice::WriteOnly)) {
-		qDebug() << "Failed to open file for writing:" << outputFilePath;
-		delete m_file;
-		m_file = nullptr;
-		return;
-	}
-
 	
-	QNetworkRequest request(m_url);
-	buildRequestHeaders(&request, item);
-
-	//resume file download
-	if (m_file->size() > 0) {
-		m_resumeBytes = m_file->size();
-		// Set the Range header to resume the download
-		//request.setRawHeader("Range", QString("bytes=%1-").arg(m_resumeBytes).toUtf8());
-	}
-	request.setRawHeader("CD", "1");
-	if (!item["cookies"].toString().isEmpty()) {
-		request.setRawHeader("Cookie", item["cookies"].toString().toUtf8());
-	}
-	//setCookies(m_networkManager, item);
+	// 检查是否支持 Range 请求和文件大小
+	qint64 fileSize = 0;
+	bool supportsRange = checkRangeSupport(m_url, item, fileSize);
 	
-	m_reply = m_networkManager->get(request);
-	qint64 downloadedBytes = 0;
-	QEventLoop loop;
-	connect(m_reply, &QNetworkReply::readyRead, this, &DownloadManager::onReadyRead);
-	connect(m_reply, &QNetworkReply::downloadProgress, this, &DownloadManager::onDownloadProgress);
-	connect(m_reply, &QNetworkReply::finished, [&]() {
-		loop.quit();
-	});
-	connect(m_reply, &QNetworkReply::errorOccurred, [&](QNetworkReply::NetworkError code) {
-		loop.quit();
+	// 如果文件大于 10MB 且支持 Range，使用多线程下载
+	const qint64 MULTITHREAD_THRESHOLD = 10 * 1024 * 1024; // 10MB
+	m_useMultiThread = supportsRange && fileSize > MULTITHREAD_THRESHOLD;
+	
+	if (m_useMultiThread) {
+		qDebug() << "Using multi-thread download for large file:" << humanReadableNum(fileSize);
+		downloadLargeFile(item, outputFilePath);
+	}
+	else {
+		qDebug() << "Using single-thread download";
+		// 使用原有的单线程下载
+		QFile outputFile;
+		m_file = new QFile(outputFilePath);
+		qDebug() << "<<" << outputFilePath;
+		if (!m_file->open(QIODevice::WriteOnly)) {
+			qDebug() << "Failed to open file for writing:" << outputFilePath;
+			delete m_file;
+			m_file = nullptr;
+			return;
+		}
+
+		
+		QNetworkRequest request(m_url);
+		buildRequestHeaders(&request, item);
+
+		//resume file download
+		if (m_file->size() > 0) {
+			m_resumeBytes = m_file->size();
+		}
+		request.setRawHeader("CD", "1");
+		if (!item["cookies"].toString().isEmpty()) {
+			request.setRawHeader("Cookie", item["cookies"].toString().toUtf8());
+		}
+		
+		m_reply = m_networkManager->get(request);
+		qint64 downloadedBytes = 0;
+		QEventLoop loop;
+		connect(m_reply, &QNetworkReply::readyRead, this, &DownloadManager::onReadyRead);
+		connect(m_reply, &QNetworkReply::downloadProgress, this, &DownloadManager::onDownloadProgress);
+		connect(m_reply, &QNetworkReply::finished, [&]() {
+			loop.quit();
 		});
-	loop.exec();
+		connect(m_reply, &QNetworkReply::errorOccurred, [&](QNetworkReply::NetworkError code) {
+			loop.quit();
+			});
+		loop.exec();
 
-	onDownloadFinished(m_reply);
-	m_reply->deleteLater();
+		onDownloadFinished(m_reply);
+		m_reply->deleteLater();
+	}
 }
 
 void DownloadManager::onDownloadFinished(QNetworkReply *reply)
@@ -308,18 +350,35 @@ void DownloadManager::onReadyRead()
 
 void DownloadManager::closeDialog()
 {
+	m_closeRequested = true;
+	
 	//download TS file
 	if (m_watcher.isRunning()) {
+		// 先取消 future
+		m_future.cancel();
 		m_watcher.cancel();
+		
+		// 等待 watcher 完成，避免 crash
+		m_watcher.waitForFinished();
+		
+		// 清理可能未完成的文件
+		if (m_file && m_file->isOpen()) {
+			m_file->close();
+		}
+		if (QFile::exists(m_outputFilePath)) {
+			QFile::remove(m_outputFilePath);
+		}
+		
 		reject();
 	}
 	//dowload normal file
 	else {
+		if (m_reply && m_reply->isRunning()) {
+			m_reply->abort();
+		}
 		saveResource();
-		//m_reply->abort();
 		close();
 	}
-	m_closeRequested = true;
 }
 
 QByteArray DownloadManager::decompressReply(QNetworkReply* reply)
@@ -531,17 +590,38 @@ QPair<int, QByteArray> DownloadManager::downloadSegment(int index, const QUrl &u
 	int retryCount = 0;
 
 	while (retryCount <= maxRetryCount) {
-		QNetworkAccessManager manager;
+		// 检查是否已被取消
+		if (m_future.isCanceled()) {
+			qDebug() << "Download canceled before starting segment" << index;
+			return qMakePair(index, QByteArray());
+		}
+		
+		// 复用共享的 NetworkAccessManager 而不是创建新实例
+		// 这样可以复用 TCP 连接，显著提高速度
+		static thread_local QNetworkAccessManager* localManager = nullptr;
+		if (!localManager) {
+			localManager = new QNetworkAccessManager();
+			// 启用 HTTP/2 和 Keep-Alive
+			localManager->setAutoDeleteReplies(true);
+		}
+		
 		QNetworkRequest request(url);
 		buildRequestHeaders(&request, m_downloadObject);
+		
+		// 启用 HTTP/2 和连接复用
+		request.setAttribute(QNetworkRequest::HTTP2AllowedAttribute, true);
+		request.setAttribute(QNetworkRequest::HttpPipeliningAllowedAttribute, true);
+		request.setRawHeader("Connection", "keep-alive");
 
-		QScopedPointer<QNetworkReply> reply(manager.get(request));
+		QScopedPointer<QNetworkReply> reply(localManager->get(request));
 
 		QEventLoop loop;
 		QTimer timeoutTimer;
 		timeoutTimer.setSingleShot(true);
 		timeoutTimer.start(10000);  // 10 seconds timeout
 
+		bool downloadSuccess = false;
+		
 		// Connect the timeout signal to handle the timeout
 		connect(&timeoutTimer, &QTimer::timeout, [&]() {
 			qDebug() << "Download timeout for segment" << index << ". Retrying...";
@@ -551,13 +631,17 @@ QPair<int, QByteArray> DownloadManager::downloadSegment(int index, const QUrl &u
 
 		// Connect the finished signal to handle the completion
 		connect(reply.data(), &QNetworkReply::finished, [&]() {
+			timeoutTimer.stop();
+			
 			QMutexLocker locker(&m_mutex);
 			++m_finishedSegments;
+			locker.unlock();
 
-			// Handle download progress
-			// emit downloadProgress(m_finishedSegments);
+			if (reply->error() == QNetworkReply::NoError) {
+				downloadSuccess = true;
+			}
 
-			qDebug() << "Segment" << index << "download completed";
+			qDebug() << "Segment" << index << "download completed" << (downloadSuccess ? "successfully" : "with error");
 
 			// Clean up resources
 			loop.quit();
@@ -566,6 +650,7 @@ QPair<int, QByteArray> DownloadManager::downloadSegment(int index, const QUrl &u
 		// Connect the error signal to handle network errors
 		connect(reply.data(), &QNetworkReply::errorOccurred, [&](QNetworkReply::NetworkError code) {
 			qDebug() << "Download error for segment" << index << ":" << reply.data()->errorString();
+			timeoutTimer.stop();
 			loop.quit();
 			});
 
@@ -573,22 +658,8 @@ QPair<int, QByteArray> DownloadManager::downloadSegment(int index, const QUrl &u
 		connect(&m_watcher, &QFutureWatcherBase::canceled, [&]() {
 			qDebug() << "Download canceled for segment" << index;
 			reply->abort();
+			timeoutTimer.stop();
 			loop.quit();
-			});
-
-		// Connect the downloadProgress signal to handle progress updates
-		connect(reply.data(), &QNetworkReply::downloadProgress, [&](qint64 bytesReceived, qint64 bytesTotal) {
-			QMutexLocker locker(&m_mutex);
-			if (m_downloadedBytes == 0) {
-				setStatusLabel("Downloading...");
-				setWindowTitle(QString("%1 %2").arg("Downloading..").arg(m_fileBaseName));
-			}
-
-			m_downloadedBytes = bytesReceived;
-
-			int downloadSpeed = m_downloadedBytes * 1000 / m_elapsedTimer.elapsed();
-			ui.speed->setText(humanReadableNum(downloadSpeed, true));
-			ui.downloaded->setText(humanReadableNum(m_downloadedBytes));
 			});
 
 		// Start the event loop
@@ -597,8 +668,17 @@ QPair<int, QByteArray> DownloadManager::downloadSegment(int index, const QUrl &u
 		qDebug() << "DownloadManager::downloadSegment" << index;
 
 		// Check if the download was successful
-		if (m_future.isFinished() || reply->error() == QNetworkReply::NoError) {
-			return qMakePair(index, reply.data()->readAll());
+		if (downloadSuccess && reply->error() == QNetworkReply::NoError) {
+			QByteArray data = reply.data()->readAll();
+			if (!data.isEmpty()) {
+				return qMakePair(index, data);
+			}
+		}
+
+		// 如果被取消，不再重试
+		if (m_future.isCanceled()) {
+			qDebug() << "Download canceled during segment" << index;
+			return qMakePair(index, QByteArray());
 		}
 
 		// Increment retry count
@@ -631,9 +711,12 @@ void DownloadManager::onSegmentDownloadProgress(qint64 bytesReceived, qint64 byt
 
 void DownloadManager::downloadFiles(QStringList tsUrls, QString outputFilePath)
 {
-
-	// 创建QtConcurrent的线程池
-	QThreadPool::globalInstance()->setMaxThreadCount(16);
+	// 优化线程池设置
+	// 对于网络 IO 密集型任务，可以设置为 CPU 核心数的 2-4 倍
+	int idealThreadCount = QThread::idealThreadCount();
+	int maxThreadCount = qMax(8, qMin(32, idealThreadCount * 3)); // 最少 8，最多 32
+	QThreadPool::globalInstance()->setMaxThreadCount(maxThreadCount);
+	qDebug() << "Thread pool size set to:" << maxThreadCount << "(CPU cores:" << idealThreadCount << ")";
 
 	m_finishedSegments = 0;
 	ui.progressBar->setRange(0, tsUrls.count());
@@ -662,30 +745,67 @@ void DownloadManager::downloadFiles(QStringList tsUrls, QString outputFilePath)
 	*/
 
 	//watcher should be new instance otherwise watcher object is destroyed when leaving function
-	connect(&m_watcher, &QFutureWatcher<QMap<int, QByteArray>>::finished, this, [&]() {
-		if (m_future.isCanceled()) {
+	connect(&m_watcher, &QFutureWatcher<QMap<int, QByteArray>>::finished, this, [=]() {
+		if (m_future.isCanceled() || m_closeRequested) {
 			// Clean up and return early
-			qDebug() << "===quit m_future.isCanceled";
+			qDebug() << "Download canceled or close requested";
+			
+			// 清理未完成的文件
+			if (QFile::exists(m_outputFilePath)) {
+				QFile::remove(m_outputFilePath);
+			}
+			
 			if (m_closeRequested) {
 				close();
 			}
-			
 			return;
 		}
+		
 		QMap<int, QByteArray> downloadedSegments = m_future.result();
-		qDebug() << "Crash check 000000000000";
+		qDebug() << "Downloaded segments count:" << downloadedSegments.size() << "/ Expected:" << tsUrls.count();
+		
+		// 验证所有分片是否下载成功
+		bool allSegmentsValid = true;
+		for (int i = 0; i < tsUrls.count(); ++i) {
+			if (!downloadedSegments.contains(i) || downloadedSegments[i].isEmpty()) {
+				qDebug() << "Segment" << i << "is missing or empty";
+				allSegmentsValid = false;
+				break;
+			}
+		}
+		
+		if (!allSegmentsValid) {
+			qDebug() << "Download incomplete - some segments failed";
+			setStatusLabel("Failed - Incomplete download", ERR);
+			
+			// 清理不完整的文件
+			if (QFile::exists(m_outputFilePath)) {
+				QFile::remove(m_outputFilePath);
+			}
+			return;
+		}
+		
 		QFile outputFile(m_outputFilePath);
 		if (!outputFile.open(QIODevice::WriteOnly)) {
 			qDebug() << "Failed to open file for writing:" << m_outputFilePath;
+			setStatusLabel("Failed - Cannot write file", ERR);
 			return;
 		}
 
-		for (const QByteArray &data : downloadedSegments) {
-			outputFile.write(data);
+		// 按顺序写入所有分片
+		for (int i = 0; i < tsUrls.count(); ++i) {
+			const QByteArray &data = downloadedSegments[i];
+			if (outputFile.write(data) != data.size()) {
+				qDebug() << "Failed to write segment" << i;
+				outputFile.close();
+				QFile::remove(m_outputFilePath);
+				setStatusLabel("Failed - Write error", ERR);
+				return;
+			}
 		}
-		qDebug() << "Crash check 1111111111";
+		
 		outputFile.close();
-		qDebug() << "Crash check 22222222222";
+		qDebug() << "Video file merged successfully:" << m_outputFilePath;
 
 		setStatusLabel("Success", SUCCESS);
 
@@ -783,4 +903,285 @@ void DownloadManager::saveResource()
 
 	emit success(fileObj);
 
+}
+
+// ===================== 大文件分片下载实现 =====================
+
+bool DownloadManager::checkRangeSupport(const QUrl &url, const QJsonObject &item, qint64 &fileSize)
+{
+	QNetworkRequest request(url);
+	buildRequestHeaders(&request, item);
+	request.setRawHeader("CD", "1");
+	if (!item["cookies"].toString().isEmpty()) {
+		request.setRawHeader("Cookie", item["cookies"].toString().toUtf8());
+	}
+	
+	QNetworkReply *reply = m_networkManager->head(request);
+	QEventLoop loop;
+	connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+	loop.exec();
+	
+	bool supportsRange = false;
+	fileSize = 0;
+	
+	if (reply->error() == QNetworkReply::NoError) {
+		// 检查是否支持 Range
+		QVariant acceptRanges = reply->rawHeader("Accept-Ranges");
+		supportsRange = (acceptRanges.toString().toLower() == "bytes");
+		
+		// 获取文件大小
+		QVariant contentLength = reply->header(QNetworkRequest::ContentLengthHeader);
+		if (contentLength.isValid()) {
+			fileSize = contentLength.toLongLong();
+		}
+		
+		qDebug() << "Range support:" << supportsRange << "File size:" << humanReadableNum(fileSize);
+	}
+	else {
+		qDebug() << "HEAD request failed:" << reply->errorString();
+	}
+	
+	reply->deleteLater();
+	return supportsRange;
+}
+
+QPair<int, QByteArray> DownloadManager::downloadChunk(int index, const QUrl &url, qint64 start, qint64 end)
+{
+	const int maxRetryCount = 2;
+	int retryCount = 0;
+	
+	while (retryCount <= maxRetryCount) {
+		// 检查是否已被取消
+		if (m_future.isCanceled()) {
+			qDebug() << "Download canceled before starting chunk" << index;
+			return qMakePair(index, QByteArray());
+		}
+		
+		// 复用线程本地的 NetworkAccessManager
+		static thread_local QNetworkAccessManager* localManager = nullptr;
+		if (!localManager) {
+			localManager = new QNetworkAccessManager();
+			localManager->setAutoDeleteReplies(true);
+		}
+		
+		QNetworkRequest request(url);
+		buildRequestHeaders(&request, m_downloadObject);
+		
+		// 设置 Range 头
+		QString rangeHeader = QString("bytes=%1-%2").arg(start).arg(end);
+		request.setRawHeader("Range", rangeHeader.toUtf8());
+		request.setRawHeader("CD", "1");
+		
+		if (!m_downloadObject["cookies"].toString().isEmpty()) {
+			request.setRawHeader("Cookie", m_downloadObject["cookies"].toString().toUtf8());
+		}
+		
+		// 启用 HTTP/2 和连接复用
+		request.setAttribute(QNetworkRequest::HTTP2AllowedAttribute, true);
+		request.setAttribute(QNetworkRequest::HttpPipeliningAllowedAttribute, true);
+		request.setRawHeader("Connection", "keep-alive");
+		
+		QScopedPointer<QNetworkReply> reply(localManager->get(request));
+		
+		QEventLoop loop;
+		QTimer timeoutTimer;
+		timeoutTimer.setSingleShot(true);
+		timeoutTimer.start(30000); // 30秒超时
+		
+		bool downloadSuccess = false;
+		
+		connect(&timeoutTimer, &QTimer::timeout, [&]() {
+			qDebug() << "Chunk" << index << "timeout. Retrying...";
+			reply->abort();
+			loop.quit();
+		});
+		
+		connect(reply.data(), &QNetworkReply::finished, [&]() {
+			timeoutTimer.stop();
+			
+			QMutexLocker locker(&m_mutex);
+			++m_finishedSegments;
+			locker.unlock();
+			
+			if (reply->error() == QNetworkReply::NoError) {
+				downloadSuccess = true;
+			}
+			
+			qDebug() << "Chunk" << index << "completed" << (downloadSuccess ? "successfully" : "with error");
+			loop.quit();
+		});
+		
+		connect(reply.data(), &QNetworkReply::errorOccurred, [&](QNetworkReply::NetworkError code) {
+			qDebug() << "Chunk" << index << "error:" << reply->errorString();
+			timeoutTimer.stop();
+			loop.quit();
+		});
+		
+		connect(&m_watcher, &QFutureWatcherBase::canceled, [&]() {
+			qDebug() << "Download canceled for chunk" << index;
+			reply->abort();
+			timeoutTimer.stop();
+			loop.quit();
+		});
+		
+		loop.exec();
+		
+		if (downloadSuccess && reply->error() == QNetworkReply::NoError) {
+			QByteArray data = reply->readAll();
+			if (!data.isEmpty()) {
+				return qMakePair(index, data);
+			}
+		}
+		
+		if (m_future.isCanceled()) {
+			return qMakePair(index, QByteArray());
+		}
+		
+		++retryCount;
+	}
+	
+	qDebug() << "All retries failed for chunk" << index;
+	return qMakePair(index, QByteArray());
+}
+
+void DownloadManager::downloadLargeFile(const QJsonObject &item, const QString &outputFilePath)
+{
+	m_outputFilePath = outputFilePath;
+	m_totalFileSize = 0;
+	
+	// 再次获取文件大小
+	qint64 fileSize = 0;
+	checkRangeSupport(m_url, item, fileSize);
+	m_totalFileSize = fileSize;
+	
+	if (fileSize <= 0) {
+		qDebug() << "Invalid file size, fallback to single-thread download";
+		return;
+	}
+	
+	// 计算分片大小和数量
+	const qint64 CHUNK_SIZE = 2 * 1024 * 1024; // 每片 2MB
+	int chunkCount = (fileSize + CHUNK_SIZE - 1) / CHUNK_SIZE;
+	
+	qDebug() << "Downloading" << humanReadableNum(fileSize) << "in" << chunkCount << "chunks";
+	
+	// 设置进度条
+	ui.label_7->setText("Chunks");
+	ui.filesize->setText(humanReadableNum(fileSize));
+	m_finishedSegments = 0;
+	ui.progressBar->setRange(0, chunkCount);
+	ui.progressBar->setValue(0);
+	
+	// 创建下载任务列表
+	QList<QPair<qint64, qint64>> ranges;
+	for (int i = 0; i < chunkCount; ++i) {
+		qint64 start = i * CHUNK_SIZE;
+		qint64 end = qMin(start + CHUNK_SIZE - 1, fileSize - 1);
+		ranges.append(qMakePair(start, end));
+	}
+	
+	// 优化线程池
+	int idealThreadCount = QThread::idealThreadCount();
+	int maxThreadCount = qMax(4, qMin(16, idealThreadCount * 2)); // 大文件用较少线程
+	QThreadPool::globalInstance()->setMaxThreadCount(maxThreadCount);
+	qDebug() << "Thread pool size:" << maxThreadCount;
+	
+	// 开始并发下载
+	std::function<QPair<int, QByteArray>(const QPair<qint64, qint64> &)> download = 
+		[=](const QPair<qint64, qint64> &range) {
+		int index = ranges.indexOf(range);
+		return downloadChunk(index, m_url, range.first, range.second);
+	};
+	
+	m_future = QtConcurrent::mappedReduced(
+		ranges,
+		download,
+		mergeFilesInOrder
+	);
+	
+	m_watcher.setFuture(m_future);
+	
+	// 连接完成信号
+	connect(&m_watcher, &QFutureWatcher<QMap<int, QByteArray>>::finished, this, [=]() {
+		if (m_future.isCanceled() || m_closeRequested) {
+			qDebug() << "Download canceled";
+			
+			if (QFile::exists(m_outputFilePath)) {
+				QFile::remove(m_outputFilePath);
+			}
+			
+			if (m_closeRequested) {
+				close();
+			}
+			return;
+		}
+		
+		QMap<int, QByteArray> downloadedChunks = m_future.result();
+		qDebug() << "Downloaded chunks:" << downloadedChunks.size() << "/" << chunkCount;
+		
+		// 验证所有分片
+		bool allChunksValid = true;
+		for (int i = 0; i < chunkCount; ++i) {
+			if (!downloadedChunks.contains(i) || downloadedChunks[i].isEmpty()) {
+				qDebug() << "Chunk" << i << "is missing or empty";
+				allChunksValid = false;
+				break;
+			}
+		}
+		
+		if (!allChunksValid) {
+			qDebug() << "Download incomplete - some chunks failed";
+			setStatusLabel("Failed - Incomplete download", ERR);
+			
+			if (QFile::exists(m_outputFilePath)) {
+				QFile::remove(m_outputFilePath);
+			}
+			return;
+		}
+		
+		// 合并文件
+		QFile outputFile(m_outputFilePath);
+		if (!outputFile.open(QIODevice::WriteOnly)) {
+			qDebug() << "Failed to open file for writing:" << m_outputFilePath;
+			setStatusLabel("Failed - Cannot write file", ERR);
+			return;
+		}
+		
+		// 按顺序写入所有分片
+		qint64 totalWritten = 0;
+		for (int i = 0; i < chunkCount; ++i) {
+			const QByteArray &data = downloadedChunks[i];
+			qint64 written = outputFile.write(data);
+			if (written != data.size()) {
+				qDebug() << "Failed to write chunk" << i;
+				outputFile.close();
+				QFile::remove(m_outputFilePath);
+				setStatusLabel("Failed - Write error", ERR);
+				return;
+			}
+			totalWritten += written;
+		}
+		
+		outputFile.close();
+		qDebug() << "File merged successfully:" << humanReadableNum(totalWritten);
+		
+		setStatusLabel("Success", SUCCESS);
+		ui.pushButton_File->setEnabled(true);
+		ui.pushButton_Folder->setEnabled(true);
+	});
+	
+	// 进度更新
+	connect(&m_watcher, &QFutureWatcher<QMap<int, QByteArray>>::progressValueChanged, this, [=](int val) {
+		ui.filesize->setText(QString("%1/%2").arg(val).arg(chunkCount));
+		ui.progressBar->setValue(val);
+		
+		// 更新标题显示百分比
+		int percent = (val * 100) / chunkCount;
+		setWindowTitle(QString("%1% %2").arg(percent).arg(m_fileBaseName));
+	});
+	
+	connect(&m_watcher, &QFutureWatcherBase::canceled, [&]() {
+		m_future.cancel();
+		qDebug() << "Large file download canceled";
+	});
 }

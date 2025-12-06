@@ -4,11 +4,17 @@
 #include "SiteManager.h"
 #include "CApplication.h"
 #include <QNetworkProxy>
+#include <QThread>
+#include <algorithm>
 #include "DownloadHandler.h"
 #include "Setting.h"
 #include "ApiManager.h"
 #include "TabWidget.h"
 #include "WebWidget.h"
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 CrossDownloader::CrossDownloader(QWidget *parent)
     : QMainWindow(parent)
@@ -133,6 +139,74 @@ void CrossDownloader::setupViewConnections()
 		processRequests(id, type, info);
 		});
 
+	connect(ui.tableWidget, &ResourceTableWidget::batchPlay, [=](QList<int> ids) {
+		for (int id : ids) {
+			QJsonObject rowInfo = m_dbmanager->getResource(QString::number(id));
+			if (rowInfo["status"].toInt() == 2) {
+				QString filePath = QDir::toNativeSeparators(rowInfo["filepath"].toString());
+				#ifdef Q_OS_WIN
+					ShellExecuteW(NULL, L"open", reinterpret_cast<const wchar_t*>(filePath.utf16()), NULL, NULL, SW_SHOW);
+				#else
+					QDesktopServices::openUrl(QUrl::fromLocalFile(rowInfo["filepath"].toString()));
+				#endif
+			}
+		}
+		});
+
+	connect(ui.tableWidget, &ResourceTableWidget::batchStart, [=](QList<int> ids) {
+		for (int id : ids) {
+			QJsonObject rowInfo = m_dbmanager->getResource(QString::number(id));
+			// 只下载未完成的项目（status != 2）
+			if (rowInfo["status"].toInt() != 2) {
+				addDownload(id);
+			}
+		}
+		statusBar()->showMessage(QStringLiteral("已添加 %1 个下载任务").arg(ids.size()));
+		});
+
+	connect(ui.tableWidget, &ResourceTableWidget::batchRemove, [=](QList<int> ids) {
+		QMessageBox::StandardButton reply = QMessageBox::question(
+			this,
+			QStringLiteral("确认删除"),
+			QStringLiteral("确定要删除选中的 %1 个项目吗？").arg(ids.size()),
+			QMessageBox::Yes | QMessageBox::No
+		);
+		
+		if (reply == QMessageBox::Yes) {
+			// 第一步：先停止所有下载任务
+			for (int id : ids) {
+				m_downloadhandler->stop(id);
+			}
+			
+			// 短暂延迟确保下载线程完全停止
+			QThread::msleep(100);
+			
+			// 第二步：构建 (row, id) 对并按行号倒序排序
+			// 从后往前删除避免索引变化
+			QList<QPair<int, int>> rowIdPairs;
+			for (int id : ids) {
+				int row = ui.tableWidget->getRow(id);
+				if (row >= 0) {
+					rowIdPairs.append(qMakePair(row, id));
+				}
+			}
+			
+			// 按行号降序排序（从大到小）
+			std::sort(rowIdPairs.begin(), rowIdPairs.end(), 
+				[](const QPair<int, int>& a, const QPair<int, int>& b) {
+					return a.first > b.first;
+				});
+			
+			// 第三步：从后往前删除行和数据库记录
+			for (const auto& pair : rowIdPairs) {
+				ui.tableWidget->removeRow(pair.first);
+				m_dbmanager->removeResource(QString::number(pair.second));
+			}
+			
+			statusBar()->showMessage(QStringLiteral("已删除 %1 个项目").arg(ids.size()));
+		}
+		});
+
 	connect(ui.tabWidget, &QTabWidget::tabCloseRequested, [=](int index) {
 		QWidget* widgetToRemove = ui.tabWidget->widget(index);
 		qDebug() << "QTabWidget::tabCloseRequested" << index << widgetToRemove;
@@ -145,6 +219,8 @@ void CrossDownloader::setupViewConnections()
 			// start
 			qDebug() << "start" << id;
 			int row = ui.tableWidget->getRow(id);
+			if (row < 0 || row >= ui.tableWidget->rowCount()) return;
+			
 			QTableWidgetItem* item = ui.tableWidget->item(row, 0);
 			if (item) {
 				item->setIcon(QIcon(":/CrossDownloader/Resources/downloading.png"));
@@ -154,6 +230,7 @@ void CrossDownloader::setupViewConnections()
 		}, [&](int id, qint64 bytesReceived, qint64 bytesTotal) {
 			// progress
 			int row = ui.tableWidget->getRow(id);
+			if (row < 0 || row >= ui.tableWidget->rowCount()) return;
 			//qDebug() << "Progress" << bytesReceived << bytesTotal << id << row;
 
 			QTableWidgetItem* item = ui.tableWidget->item(row, 1);
@@ -165,6 +242,8 @@ void CrossDownloader::setupViewConnections()
 			// finish
 			qDebug() << "Task with is finished" << id;
 			int row = ui.tableWidget->getRow(id);
+			if (row < 0 || row >= ui.tableWidget->rowCount()) return;
+			
 			QTableWidgetItem* item = ui.tableWidget->item(row, 0);
 			if (item) {
 				item->setIcon(m_videoIcon);
@@ -180,16 +259,22 @@ void CrossDownloader::setupViewConnections()
 			// error
 			qDebug() << "Task Error." << id << error;
 			int row = ui.tableWidget->getRow(id);
-			QTableWidgetItem* item = ui.tableWidget->item(row, 0);
-			if (item) {
-				item->setIcon(QIcon(":/CrossDownloader/Resources/fail.png"));
+			if (row < 0 || row >= ui.tableWidget->rowCount()) return;
+			
+			QTableWidgetItem* item0 = ui.tableWidget->item(row, 0);
+			if (item0) {
+				item0->setIcon(QIcon(":/CrossDownloader/Resources/fail.png"));
 				//update db status
 				QJsonObject res;
 				res["status"] = -1;
 				m_dbmanager->updateResource(id, res);
 				ui.tableWidget->updateView();
 			}
-			ui.tableWidget->item(row, 1)->setText("Err");
+			
+			QTableWidgetItem* item1 = ui.tableWidget->item(row, 1);
+			if (item1) {
+				item1->setText("Err");
+			}
 		});
 }
 
@@ -225,6 +310,11 @@ void CrossDownloader::buildUI()
 	ui.tableWidget->setColumnWidth(0, 300);
 	ui.tableWidget->setContextMenuPolicy(Qt::CustomContextMenu);
 	ui.tableWidget->setMenuType(ResourceTableWidget::Menu::UserType);
+	
+	// 重要：覆盖 UI 文件中的单选设置，启用多选模式
+	ui.tableWidget->setSelectionMode(QAbstractItemView::ExtendedSelection);
+	ui.tableWidget->setSelectionBehavior(QAbstractItemView::SelectRows);
+	ui.tableWidget->setFocusPolicy(Qt::StrongFocus);
 
 	//ui.monitor->setVisible(false);
 
@@ -507,13 +597,13 @@ void CrossDownloader::processRequests(const QStringList& urls, const QString& in
 {
 	statusBar()->showMessage(QStringLiteral("读取数据中..."));
 	//ResourceDialog* resDialog = new ResourceDialog(this);
-	//qDebug() << "openInput" << urls << accessManager.resolveUrl(urls[0]);
+	qDebug() << "openInput" << urls ;
 	int index;
 	if (type == APIType::COMMENT) {
 		
 	}
 	m_apimanager->call(urls[0], type, [=](ResourceDialog* resDialog, const QJsonObject& results) {
-		qDebug() << "Open ResourceDialog" << results.value("resourceView") << results.value("resourceView").toBool();
+		qDebug() << "Open ResourceDialog" << results << results.value("resourceView").toBool();
 
 		if (type == APIType::COMMENT) {
 			processCommentsTabView(0, ui.tabWidget->currentIndex(), results);
@@ -795,7 +885,7 @@ bool InputDialog::validator(const QString& url, APIType type)
 	case APIType::COMMENT:
 		break;
 	case APIType::LIVE:
-		if (url.indexOf("live.douyin.com") == -1 || url.indexOf("douyin.com/root/live") == -1 || url.indexOf("www.douyin.com/follow/live") == -1) {
+		if (url.indexOf("live.douyin.com") != -1 && url.indexOf("douyin.com/root/live") != -1 && url.indexOf("douyin.com/follow/live") != -1) {
 			status = false;
 		}
 		break;
@@ -816,6 +906,7 @@ void InputDialog::setupViewConnections()
 			return;
 		}
 		if (!Utils::siteVerfiy(inputString) || !validator(urls.at(0), currentType())) {
+			qDebug() << "InputDialog::setupViewConnections invalid url" << inputString << Utils::siteVerfiy(inputString) << validator(urls.at(0), currentType());
 			QMessageBox::warning(0, QStringLiteral("CrossDownloader HINT"), QStringLiteral("输入链接有误，目前支持抖音,小红书，请重新输入"));
 			return;
 		}
@@ -861,9 +952,14 @@ ResourceDialog::ResourceDialog(QWidget *parent)
 	
 	ui.progressBar->setStyle(QStyleFactory::create("windowsvista"));
 	ui.downloadPath->setText(CApplication::downloadPath());
+	
+	// 单选模式用于行高亮，checkbox 独立控制多选
+	ui.tableWidget->setSelectionMode(QAbstractItemView::SingleSelection);
+	ui.tableWidget->setSelectionBehavior(QAbstractItemView::SelectRows);
+	
 	ui.tableWidget->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
 	ui.tableWidget->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
-	ui.tableWidget->setColumnWidth(0, 20);
+	ui.tableWidget->setColumnWidth(0, 30);
 
 	ui.loadmore->hide();
 
