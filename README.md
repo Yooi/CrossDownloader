@@ -1,3 +1,5 @@
+
+
 <h1 align="center">
   <br>
   <a href="https://cdr.lnk5.com/?ref=git"><img src="https://github.com/user-attachments/assets/1e638866-ead9-409d-9ecf-f77b5f8da0b2" alt="CrossDownloader" width="200"></a>
@@ -36,6 +38,10 @@ https://github.com/user-attachments/assets/aed1f583-c149-41ec-aa6c-9bdb572a50e2
 ## 📸 Screenshots
 
 <img height="auto" src="https://github.com/user-attachments/assets/cb40ee0c-65c4-49b3-b529-9c936506aa10">
+
+## 📥 Installation
+
+Download the latest pre-compiled binaries for Windows, macOS, or Linux from the [GitHub Releases](https://github.com/Yooi/CrossDownloader/releases) page. Extract the archive and run the application to begin using CrossDownloader.
 
 ## 🌟 Overview
 
@@ -157,6 +163,3 @@ copies or substantial portions of the Software.
     <img src="https://img.shields.io/badge/Email-support@crossdownloader.com-D14836?style=flat-square&logo=gmail&logoColor=white">
   </a>
 </p>
-
-
-
